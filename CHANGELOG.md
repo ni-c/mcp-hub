@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <!-- #region changelog -->
 
+## [0.13.2] - 2026-12-01
+
+### Security
+
+- `cross-spawn` 7.1.2 (was 7.0.6, GHSA-ghv9-86vm-4v8m, critical). The hub
+  starts stdio upstreams through `@modelcontextprotocol/client`, which spawns
+  them with `cross-spawn`; below 7.1.0 a crafted argument could inject a
+  command on Windows when the upstream command is a batch file. The container
+  image runs on Linux and was not affected.
+
 ## [0.13.1] - 2026-11-19
 
 ### Changed
