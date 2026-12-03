@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <!-- #region changelog -->
 
+## [Unreleased]
+
+### Fixed
+
+- **A JSON-RPC `-32601` on the keepalive `ping` no longer restarts a healthy
+  child.** A 2025-era HTTP server that answers `ping` with `-32601 Method not
+  found` was closed and entered the restart backoff, even though the reply
+  proves the peer is alive. The supervisor now leaves that server `up` and
+  stops probing it until it restarts. Any other JSON-RPC error (for example a
+  transient `-32603`) also leaves the server up for that round and the next
+  interval pings again. Timeouts and transport failures still restart the
+  child. `MCP_PING_INTERVAL_MS=0` disables the probe.
+
 ## [0.13.2] - 2026-12-01
 
 ### Security
