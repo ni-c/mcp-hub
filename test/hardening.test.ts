@@ -4,8 +4,7 @@ import path from 'node:path';
 import { Readable } from 'node:stream';
 import { spawn } from 'node:child_process';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { ProtocolError, ProtocolErrorCode } from '@modelcontextprotocol/server';
-import { SdkError, SdkErrorCode, SdkHttpError, SseError } from '@modelcontextprotocol/client';
+import { ProtocolError, ProtocolErrorCode, SdkError, SdkErrorCode, SdkHttpError, SseError } from '@modelcontextprotocol/client';
 import { ManagedServer, listAllTools } from '../src/supervisor.js';
 import { AuthStore, MAX_UNAPPROVED_CLIENTS } from '../src/auth/store.js';
 import { LoginRateLimiter } from '../src/auth/rate-limit.js';
@@ -133,30 +132,72 @@ describe('ManagedServer restart reporting', () => {
     await server.stop();
   });
 
-  it('on -32601 marks ping unsupported, stops the ping timer and leaves the child up', async () => {
+  it('on -32601 leaves the child up, keeps the ping timer and logs it once', async () => {
     vi.useFakeTimers();
+    const logged = vi.spyOn(console, 'error').mockImplementation(() => {});
     try {
       const { server, counts } = pingingServer('partial', new ProtocolError(ProtocolErrorCode.MethodNotFound, 'Method not found: ping'), { pingIntervalMs: 1000 });
       server['armPingTimer']();
-      expect(server['pingTimer']).toBeDefined();
 
-      await vi.advanceTimersByTimeAsync(1000);
-      expect(counts.pings).toBe(1);
+      await vi.advanceTimersByTimeAsync(3000);
+      // Still asked every interval: the reply is what notices the day it stops.
+      expect(counts.pings).toBe(3);
       expect(counts.closes).toBe(0);
       expect(server.state).toBe('up');
-      expect(server['pingUnsupported']).toBe(true);
-      expect(server['pingTimer']).toBeUndefined();
+      expect(server['pingTimer']).toBeDefined();
+      expect(server['lastPingErrorCode']).toBe(ProtocolErrorCode.MethodNotFound);
+      expect(logged.mock.calls.filter(([line]) => String(line).includes('ping not supported'))).toHaveLength(1);
+      await server.stop();
+    } finally {
+      logged.mockRestore();
+      vi.useRealTimers();
+    }
+  });
 
-      // The timer is gone, so later intervals never ask again.
-      await vi.advanceTimersByTimeAsync(5000);
-      expect(counts.pings).toBe(1);
-      // And a direct call is a no-op too.
-      await server['checkAlive']();
-      expect(counts.pings).toBe(1);
+  it('logs a ping error code once, again after a successful ping, and again for a new code', async () => {
+    const logged = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const server = new ManagedServer('changing', { kind: 'stdio', command: '/bin/false', args: [], env: {}, hub: true });
+      server.state = 'up';
+      const replies: Array<Error | undefined> = [
+        new ProtocolError(ProtocolErrorCode.MethodNotFound, 'Method not found: ping'),
+        undefined,
+        new ProtocolError(ProtocolErrorCode.MethodNotFound, 'Method not found: ping'),
+        new ProtocolError(ProtocolErrorCode.InternalError, 'Internal error'),
+        new ProtocolError(ProtocolErrorCode.InternalError, 'Internal error')
+      ];
+      server.client = {
+        getNegotiatedProtocolVersion: () => '2025-11-25',
+        ping: async () => {
+          const reply = replies.shift();
+          if (reply) throw reply;
+          return {};
+        },
+        close: async () => {}
+      } as unknown as NonNullable<ManagedServer['client']>;
+
+      const seen: Array<number | undefined> = [];
+      for (let round = 0; round < 5; round += 1) {
+        await server['checkAlive']();
+        seen.push(server['lastPingErrorCode']);
+      }
+
+      expect(seen).toEqual([
+        ProtocolErrorCode.MethodNotFound,
+        undefined,
+        ProtocolErrorCode.MethodNotFound,
+        ProtocolErrorCode.InternalError,
+        ProtocolErrorCode.InternalError
+      ]);
+      const lines = logged.mock.calls.map(([line]) => String(line)).filter(line => line.startsWith('[changing]'));
+      expect(lines).toHaveLength(3);
+      expect(lines[0]).toContain('ping not supported');
+      expect(lines[1]).toContain('ping not supported');
+      expect(lines[2]).toContain('ping returned a JSON-RPC error');
       expect(server.state).toBe('up');
       await server.stop();
     } finally {
-      vi.useRealTimers();
+      logged.mockRestore();
     }
   });
 
@@ -168,7 +209,7 @@ describe('ManagedServer restart reporting', () => {
 
       await vi.advanceTimersByTimeAsync(1000);
       expect(counts.pings).toBe(1);
-      expect(server['pingUnsupported']).toBe(false);
+      expect(server['lastPingErrorCode']).toBe(ProtocolErrorCode.InternalError);
       expect(server['pingTimer']).toBeDefined();
 
       await vi.advanceTimersByTimeAsync(1000);
@@ -198,28 +239,29 @@ describe('ManagedServer restart reporting', () => {
     ['SseError with numeric code and "Method not found" text', () => new SseError(404, 'Method not found', {} as ErrorEvent)],
     ['plain Error with "Method not found" text', () => new Error('Method not found')],
     ['plain Error with ECONNRESET', () => Object.assign(new Error('fetch failed'), { code: 'ECONNRESET' })],
-    ['plain Error with a numeric code that is not a ProtocolError', () => Object.assign(new Error('boom'), { code: -32601 })]
+    ['plain Error with a numeric code that is not a ProtocolError', () => Object.assign(new Error('boom'), { code: -32601 })],
+    ['ProtocolError -32001 (session not found at HTTP 200)', () => new ProtocolError(-32001, 'Session not found')],
+    ['ProtocolError -32000 (no valid session at HTTP 200)', () => new ProtocolError(-32000, 'Bad Request: No valid session ID provided')]
   ];
   for (const [what, make] of transportFailures) {
     it(`restarts the child when ping fails with ${what}`, async () => {
       const { server, counts } = pingingServer('gone', make());
       await server['checkAlive']();
       expect(counts.closes).toBe(1);
-      expect(server['pingUnsupported']).toBe(false);
       expect(server.state).toBe('down');
       await server.stop();
     });
   }
 
-  it('resets pingUnsupported after a restart', async () => {
+  it('forgets the last ping error code after a restart', async () => {
     const server = new ManagedServer('everything', { kind: 'stdio', command: process.execPath, args: [path.resolve('node_modules/@modelcontextprotocol/server-everything/dist/index.js')], env: {}, hub: true }, { onDemand: true, idleMs: 60_000 });
     try {
       await server.start();
-      server['pingUnsupported'] = true;
+      server['lastPingErrorCode'] = ProtocolErrorCode.MethodNotFound;
       await server.sleep();
       await server.wake();
       expect(server.state).toBe('up');
-      expect(server['pingUnsupported']).toBe(false);
+      expect(server['lastPingErrorCode']).toBeUndefined();
       expect(server['pingTimer']).toBeDefined();
     } finally {
       await server.stop();

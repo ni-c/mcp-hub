@@ -1,7 +1,6 @@
 import { StdioClientTransport, getDefaultEnvironment } from '@modelcontextprotocol/client/stdio';
-import { AuthorizationServerMismatchError, Client, StreamableHTTPClientTransport, SSEClientTransport, UnauthorizedError } from '@modelcontextprotocol/client';
+import { AuthorizationServerMismatchError, Client, ProtocolError, ProtocolErrorCode, StreamableHTTPClientTransport, SSEClientTransport, UnauthorizedError } from '@modelcontextprotocol/client';
 import type { Transport, ServerCapabilities, Implementation, Tool, McpSubscription, SubscriptionFilter } from '@modelcontextprotocol/client';
-import { ProtocolError, ProtocolErrorCode } from '@modelcontextprotocol/server';
 import type { ServerEvent } from '@modelcontextprotocol/server';
 import { ListToolsResultSchema } from '@modelcontextprotocol/core';
 import { VERSION } from './version.js';
@@ -69,6 +68,13 @@ function eraHasPing(client: Client): boolean {
   // predates the negotiation API. Those all have ping.
   return era === undefined || era < '2026-07-28';
 }
+
+/**
+ * JSON-RPC errors that SDK servers send for a session they no longer know,
+ * at HTTP 200 as well as the spec's 404. The peer is up, but only a new
+ * session — a restart — gets the child working again.
+ */
+const SESSION_LOST_CODES: ReadonlySet<number> = new Set([-32000, -32001]);
 
 /**
  * Remote upstreams get their configured headers on EVERY request via a fetch
@@ -257,12 +263,8 @@ export class ManagedServer {
   private startedAt = 0;
   private restartTimer?: NodeJS.Timeout;
   private pingTimer?: NodeJS.Timeout;
-  /**
-   * Set when a ping comes back as a JSON-RPC error (typically -32601). The
-   * child answered, so it is alive; asking again every interval would only
-   * repeat a method it does not have.
-   */
-  private pingUnsupported = false;
+  /** The JSON-RPC error code the last ping answered with, so each is logged once. */
+  private lastPingErrorCode?: number;
   private stopping = false;
   /** Failed restarts since the server was last up or used; a start that
    *  reaches 'up' and markUsed() reset it, wake() does not. */
@@ -500,7 +502,7 @@ export class ManagedServer {
       return;
     }
     this.client = client;
-    this.pingUnsupported = false;
+    this.lastPingErrorCode = undefined;
     this.serverInfo = client.getServerVersion();
     this.capabilities = client.getServerCapabilities();
     this.state = 'up';
@@ -746,25 +748,21 @@ export class ManagedServer {
     // Sending some other request as a substitute heartbeat would be worse: it
     // would be a call the operator never asked for, against a server that
     // charges for it or logs it, every interval, forever.
-    if (!eraHasPing(client) || this.pingUnsupported) return;
+    if (!eraHasPing(client)) return;
     try {
       await client.ping({ timeout: PING_TIMEOUT_MS });
+      this.lastPingErrorCode = undefined;
     } catch (error) {
-      // A JSON-RPC error reply is a protocol answer, not a missing peer.
-      // Only -32601 means the child has no `ping`: stop probing it. Any other
-      // code (e.g. a transient -32603) leaves it alive for this round and the
-      // next interval pings again. Timeouts and transport failures are not
-      // ProtocolErrors and still fall through to the restart below.
-      if (ProtocolError.isInstance(error)) {
-        if (error.code === ProtocolErrorCode.MethodNotFound) {
-          this.pingUnsupported = true;
-          if (this.pingTimer) {
-            clearInterval(this.pingTimer);
-            this.pingTimer = undefined;
-          }
-          console.error(`[${this.name}] ping not supported, leaving server up: ${logSafe(error.message, 500)}`);
-        } else {
-          console.error(`[${this.name}] ping returned a JSON-RPC error, server is alive: ${logSafe(error.message, 500)}`);
+      // A JSON-RPC error reply is an answer, so the peer is alive. That holds
+      // for -32601 from a server without `ping` (#149) too, and it is still
+      // asked every interval: the reply is how the hub notices the day it stops
+      // coming. Timeouts, transport failures and a lost session are not answers
+      // a running child can recover from, and fall through to the restart.
+      if (ProtocolError.isInstance(error) && !SESSION_LOST_CODES.has(error.code)) {
+        if (this.lastPingErrorCode !== error.code) {
+          this.lastPingErrorCode = error.code;
+          const what = error.code === ProtocolErrorCode.MethodNotFound ? 'ping not supported' : 'ping returned a JSON-RPC error';
+          console.error(`[${this.name}] ${what}, server is alive: ${logSafe(error.message, 500)}`);
         }
         return;
       }
