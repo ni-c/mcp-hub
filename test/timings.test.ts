@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import { nonNegativeIntegerEnv, positiveIntegerEnv } from '../src/mcp-limits.js';
 
@@ -26,6 +26,30 @@ describe('timings', () => {
     expect(timings.MAX_UNUSED_RESTARTS).toBe(5);
     expect(timings.IDLE_SWEEP_INTERVAL_MS).toBe(60_000);
     expect(timings.CONFIG_POLL_INTERVAL_MS).toBe(3_000);
+  });
+
+  it('reads MCP_PING_INTERVAL_MS=0 as "probe disabled" through src/timings.ts', async () => {
+    vi.resetModules();
+    process.env.MCP_PING_INTERVAL_MS = '0';
+    try {
+      const timings = await import('../src/timings.js');
+      expect(timings.PING_INTERVAL_MS).toBe(0);
+    } finally {
+      delete process.env.MCP_PING_INTERVAL_MS;
+      vi.resetModules();
+    }
+  });
+
+  it('falls back to 60000 for a bad MCP_PING_INTERVAL_MS', async () => {
+    vi.resetModules();
+    process.env.MCP_PING_INTERVAL_MS = '-5';
+    try {
+      const timings = await import('../src/timings.js');
+      expect(timings.PING_INTERVAL_MS).toBe(60_000);
+    } finally {
+      delete process.env.MCP_PING_INTERVAL_MS;
+      vi.resetModules();
+    }
   });
 
   it('leaves the minute knob in charge when IDLE_TIMEOUT_MS is unset', async () => {
@@ -59,8 +83,9 @@ describe('timings', () => {
     it('accepts zero only where zero has a meaning', () => {
       process.env.MCP_TIMINGS_PROBE = '0';
       try {
-        // A ping interval of 0 would busy-loop; an unused-restart budget of 0
-        // means "do not retry", which is a thing an operator may want.
+        // A ping interval of 0 now means "do not probe" (nonNegativeIntegerEnv);
+        // an unused-restart budget of 0 means "do not retry". A positive-only
+        // parser still rejects 0 so a typo cannot start a busy loop.
         expect(positiveIntegerEnv('MCP_TIMINGS_PROBE', 42)).toBe(42);
         expect(nonNegativeIntegerEnv('MCP_TIMINGS_PROBE', 42)).toBe(0);
       } finally {

@@ -4,6 +4,8 @@ import path from 'node:path';
 import { Readable } from 'node:stream';
 import { spawn } from 'node:child_process';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { ProtocolError, ProtocolErrorCode } from '@modelcontextprotocol/server';
+import { SdkError, SdkErrorCode, SdkHttpError, SseError } from '@modelcontextprotocol/client';
 import { ManagedServer, listAllTools } from '../src/supervisor.js';
 import { AuthStore, MAX_UNAPPROVED_CLIENTS } from '../src/auth/store.js';
 import { LoginRateLimiter } from '../src/auth/rate-limit.js';
@@ -24,6 +26,25 @@ function tmpDir(): string {
 afterEach(() => {
   while (tmpDirs.length) fs.rmSync(tmpDirs.pop()!, { recursive: true, force: true });
 });
+
+/** A ManagedServer in state `up` whose client.ping() rejects with `error`. */
+function pingingServer(name: string, error: unknown, opts: { pingIntervalMs?: number } = {}) {
+  const server = new ManagedServer(name, { kind: 'stdio', command: '/bin/false', args: [], env: {}, hub: true }, opts);
+  server.state = 'up';
+  const counts = { pings: 0, closes: 0 };
+  server.client = {
+    getNegotiatedProtocolVersion: () => '2025-11-25',
+    ping: async () => {
+      counts.pings += 1;
+      throw error;
+    },
+    close: async () => {
+      counts.closes += 1;
+      server['onExit']('connection closed');
+    }
+  } as unknown as NonNullable<ManagedServer['client']>;
+  return { server, counts };
+}
 
 describe('ManagedServer restart reporting', () => {
   it('ignores a second exit report for the same run', async () => {
@@ -109,6 +130,113 @@ describe('ManagedServer restart reporting', () => {
     expect(pings).toBe(1);
     expect(server.state).toBe('up');
 
+    await server.stop();
+  });
+
+  it('on -32601 marks ping unsupported, stops the ping timer and leaves the child up', async () => {
+    vi.useFakeTimers();
+    try {
+      const { server, counts } = pingingServer('partial', new ProtocolError(ProtocolErrorCode.MethodNotFound, 'Method not found: ping'), { pingIntervalMs: 1000 });
+      server['armPingTimer']();
+      expect(server['pingTimer']).toBeDefined();
+
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(counts.pings).toBe(1);
+      expect(counts.closes).toBe(0);
+      expect(server.state).toBe('up');
+      expect(server['pingUnsupported']).toBe(true);
+      expect(server['pingTimer']).toBeUndefined();
+
+      // The timer is gone, so later intervals never ask again.
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(counts.pings).toBe(1);
+      // And a direct call is a no-op too.
+      await server['checkAlive']();
+      expect(counts.pings).toBe(1);
+      expect(server.state).toBe('up');
+      await server.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('on -32603 leaves the child up and pings again on the next interval', async () => {
+    vi.useFakeTimers();
+    try {
+      const { server, counts } = pingingServer('flaky', new ProtocolError(ProtocolErrorCode.InternalError, 'Internal error'), { pingIntervalMs: 1000 });
+      server['armPingTimer']();
+
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(counts.pings).toBe(1);
+      expect(server['pingUnsupported']).toBe(false);
+      expect(server['pingTimer']).toBeDefined();
+
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(counts.pings).toBe(2);
+      expect(counts.closes).toBe(0);
+      expect(server.state).toBe('up');
+      await server.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps a child up for other JSON-RPC errors such as -32602', async () => {
+    const { server, counts } = pingingServer('invalid', new ProtocolError(ProtocolErrorCode.InvalidParams, 'Invalid params'));
+    await server['checkAlive']();
+    await server['checkAlive']();
+    expect(counts.pings).toBe(2);
+    expect(counts.closes).toBe(0);
+    expect(server.state).toBe('up');
+    await server.stop();
+  });
+
+  const transportFailures: Array<[string, () => unknown]> = [
+    ['SdkError REQUEST_TIMEOUT', () => new SdkError(SdkErrorCode.RequestTimeout, 'Request timed out')],
+    ['SdkError CONNECTION_CLOSED', () => new SdkError(SdkErrorCode.ConnectionClosed, 'Connection closed')],
+    ['SdkHttpError with "Method not found" text', () => new SdkHttpError(SdkErrorCode.ClientHttpNotImplemented, 'Method not found', { status: 501 })],
+    ['SseError with numeric code and "Method not found" text', () => new SseError(404, 'Method not found', {} as ErrorEvent)],
+    ['plain Error with "Method not found" text', () => new Error('Method not found')],
+    ['plain Error with ECONNRESET', () => Object.assign(new Error('fetch failed'), { code: 'ECONNRESET' })],
+    ['plain Error with a numeric code that is not a ProtocolError', () => Object.assign(new Error('boom'), { code: -32601 })]
+  ];
+  for (const [what, make] of transportFailures) {
+    it(`restarts the child when ping fails with ${what}`, async () => {
+      const { server, counts } = pingingServer('gone', make());
+      await server['checkAlive']();
+      expect(counts.closes).toBe(1);
+      expect(server['pingUnsupported']).toBe(false);
+      expect(server.state).toBe('down');
+      await server.stop();
+    });
+  }
+
+  it('resets pingUnsupported after a restart', async () => {
+    const server = new ManagedServer('everything', { kind: 'stdio', command: process.execPath, args: [path.resolve('node_modules/@modelcontextprotocol/server-everything/dist/index.js')], env: {}, hub: true }, { onDemand: true, idleMs: 60_000 });
+    try {
+      await server.start();
+      server['pingUnsupported'] = true;
+      await server.sleep();
+      await server.wake();
+      expect(server.state).toBe('up');
+      expect(server['pingUnsupported']).toBe(false);
+      expect(server['pingTimer']).toBeDefined();
+    } finally {
+      await server.stop();
+    }
+  });
+
+  it('does not arm a ping timer when the interval is 0', async () => {
+    const server = new ManagedServer('quiet', { kind: 'stdio', command: '/bin/false', args: [], env: {}, hub: true }, { pingIntervalMs: 0 });
+    server['armPingTimer']();
+    expect(server['pingTimer']).toBeUndefined();
+    await server.stop();
+  });
+
+  it('arms a ping timer when the interval is positive', async () => {
+    const server = new ManagedServer('watched', { kind: 'stdio', command: '/bin/false', args: [], env: {}, hub: true }, { pingIntervalMs: 60_000 });
+    server['armPingTimer']();
+    expect(server['pingTimer']).toBeDefined();
     await server.stop();
   });
 

@@ -1,6 +1,7 @@
 import { StdioClientTransport, getDefaultEnvironment } from '@modelcontextprotocol/client/stdio';
 import { AuthorizationServerMismatchError, Client, StreamableHTTPClientTransport, SSEClientTransport, UnauthorizedError } from '@modelcontextprotocol/client';
 import type { Transport, ServerCapabilities, Implementation, Tool, McpSubscription, SubscriptionFilter } from '@modelcontextprotocol/client';
+import { ProtocolError, ProtocolErrorCode } from '@modelcontextprotocol/server';
 import type { ServerEvent } from '@modelcontextprotocol/server';
 import { ListToolsResultSchema } from '@modelcontextprotocol/core';
 import { VERSION } from './version.js';
@@ -135,6 +136,8 @@ export interface ManagedServerOptions {
   maxUnusedRestarts?: number;
   /** Test hook: initial restart backoff. */
   backoffInitialMs?: number;
+  /** Test hook: keepalive ping interval. `0` disables the probe. */
+  pingIntervalMs?: number;
   /** Outbound OAuth for a remote server that needs it. Injected here rather
    *  than built in buildTransport(), which runs on every single start. */
   auth?: UpstreamAuth;
@@ -254,6 +257,12 @@ export class ManagedServer {
   private startedAt = 0;
   private restartTimer?: NodeJS.Timeout;
   private pingTimer?: NodeJS.Timeout;
+  /**
+   * Set when a ping comes back as a JSON-RPC error (typically -32601). The
+   * child answered, so it is alive; asking again every interval would only
+   * repeat a method it does not have.
+   */
+  private pingUnsupported = false;
   private stopping = false;
   /** Failed restarts since the server was last up or used; a start that
    *  reaches 'up' and markUsed() reset it, wake() does not. */
@@ -491,6 +500,7 @@ export class ManagedServer {
       return;
     }
     this.client = client;
+    this.pingUnsupported = false;
     this.serverInfo = client.getServerVersion();
     this.capabilities = client.getServerCapabilities();
     this.state = 'up';
@@ -529,8 +539,7 @@ export class ManagedServer {
     // same gap: whatever changed while the child was away is invisible to them
     // too. One re-read tells them so.
     if (this.options.aggregateWantsTools?.() === true) this.options.onUpstreamEvent?.({ kind: 'tools_list_changed' });
-    this.pingTimer = setInterval(() => void this.checkAlive(), PING_INTERVAL_MS);
-    this.pingTimer.unref();
+    this.armPingTimer();
   }
 
   /** One change event to this route's listeners and to the /hub aggregate. */
@@ -700,6 +709,17 @@ export class ManagedServer {
     }
   }
 
+  /**
+   * Start the keepalive probe, or do nothing when the interval is `0`.
+   * An interval of 0 would otherwise busy-loop `setInterval`.
+   */
+  private armPingTimer(): void {
+    const intervalMs = this.options.pingIntervalMs ?? PING_INTERVAL_MS;
+    if (intervalMs <= 0) return;
+    this.pingTimer = setInterval(() => void this.checkAlive(), intervalMs);
+    this.pingTimer.unref();
+  }
+
   private async checkAlive(): Promise<void> {
     // The ping usually fails *because* the connection went away, in which case
     // transport.onclose -> onExit has already set this.client to undefined by
@@ -726,10 +746,28 @@ export class ManagedServer {
     // Sending some other request as a substitute heartbeat would be worse: it
     // would be a call the operator never asked for, against a server that
     // charges for it or logs it, every interval, forever.
-    if (!eraHasPing(client)) return;
+    if (!eraHasPing(client) || this.pingUnsupported) return;
     try {
       await client.ping({ timeout: PING_TIMEOUT_MS });
     } catch (error) {
+      // A JSON-RPC error reply is a protocol answer, not a missing peer.
+      // Only -32601 means the child has no `ping`: stop probing it. Any other
+      // code (e.g. a transient -32603) leaves it alive for this round and the
+      // next interval pings again. Timeouts and transport failures are not
+      // ProtocolErrors and still fall through to the restart below.
+      if (ProtocolError.isInstance(error)) {
+        if (error.code === ProtocolErrorCode.MethodNotFound) {
+          this.pingUnsupported = true;
+          if (this.pingTimer) {
+            clearInterval(this.pingTimer);
+            this.pingTimer = undefined;
+          }
+          console.error(`[${this.name}] ping not supported, leaving server up: ${logSafe(error.message, 500)}`);
+        } else {
+          console.error(`[${this.name}] ping returned a JSON-RPC error, server is alive: ${logSafe(error.message, 500)}`);
+        }
+        return;
+      }
       console.error(`[${this.name}] ping failed, restarting: ${logSafe((error as Error).message, 500)}`);
       // close() triggers transport.onclose -> onExit -> restart with backoff.
       // Already-closed transports reject here; onExit has then run regardless.
