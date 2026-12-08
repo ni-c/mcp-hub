@@ -13,6 +13,8 @@
 # The expiry is deliberate: on that date the image scan fails again and this
 # list has to be decided anew. Delete it as soon as an npm release vendors
 # tar >= 8.0.2 (check `npm view npm@latest dependencies.tar`).
+CVE-2026-140118 exp:2027-01-31
+CVE-2026-140119 exp:2027-01-31
 CVE-2026-140229 exp:2027-01-31
 CVE-2026-140230 exp:2027-01-31
 CVE-2026-140231 exp:2027-01-31
