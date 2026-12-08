@@ -381,14 +381,13 @@ async function loginBehind(externalUrl: string) {
   const provider = {
     interactionDetails: async () => ({ uid: 'u1', prompt: { name: 'login' }, params: { client_id: 'c', redirect_uri: REDIRECT_URI } }),
     Client: { find: async () => undefined },
-    interactionFinished: async (_req: unknown, res: express.Response) => {
-      res.status(204).end();
-    }
+    interactionResult: async () => new URL('/authorize/u1', externalUrl).href
   };
   const app = express();
   app.use(createOidcInteractionRoutes({ provider: provider as never, store, externalUrl, password: 'test-password' }));
   const res = await request(app).post('/interaction/u1/login').type('form').send({ request: 'u1', password: 'test-password' });
-  expect(res.status).toBe(204);
+  expect(res.status).toBe(303);
+  expect(res.headers.location).toBe('continue');
   const header = ([] as string[]).concat(res.headers['set-cookie'] ?? []).find(line => line.includes('mcp_hub_session'))!;
   return { header, store };
 }
@@ -415,6 +414,72 @@ describe('the session cookie behind HTTPS', () => {
     expect(readSessionCookie(`mcp_hub_session=${value}`, store.cookieSecret, false)).toBe(value);
     expect(readSessionCookie(`__Host-mcp_hub_session=${value}`, store.cookieSecret, false)).toBeUndefined();
     expect(sessionCookieName(true)).toBe('__Host-mcp_hub_session');
+  });
+});
+
+/** The hand-off route over a provider stub that returns whatever the test says. */
+function handoffApp(details: (() => Promise<unknown>) | Record<string, unknown>) {
+  const provider = {
+    interactionDetails: typeof details === 'function' ? details : async () => details,
+    Client: { find: async () => undefined }
+  };
+  const app = express();
+  app.use(createOidcInteractionRoutes({ provider: provider as never, store: new AuthStore(directory()), externalUrl: 'https://hub.example/', password: 'test-password' }));
+  return app;
+}
+
+describe('the hand-off page after a login or consent answer (#157)', () => {
+  const answered = { uid: 'u1', result: { consent: {} } };
+
+  it('sends the browser on to the provider\'s resume URL with a refresh and a link, and nothing else', async () => {
+    const res = await request(handoffApp({ ...answered, returnTo: 'https://hub.example/authorize/u1' })).get('/interaction/u1/continue');
+    expect(res.status).toBe(200);
+    expect(res.text).toContain('<meta http-equiv="refresh" content="0;url=https://hub.example/authorize/u1">');
+    expect(res.text).toContain('<a href="https://hub.example/authorize/u1">Continue</a>');
+    expect(res.text).not.toMatch(/<script|<form/i);
+    expect(res.headers['content-security-policy']).toContain("form-action 'self';");
+    expect(res.headers['cache-control']).toBe('no-store');
+  });
+
+  it('refuses anything but the interaction\'s own resume URL', async () => {
+    for (const returnTo of [
+      'https://evil.example/authorize/u1',
+      'http://hub.example/authorize/u1',
+      'https://hub.example:8443/authorize/u1',
+      'javascript:alert(1)',
+      'blob:https://hub.example/authorize/u1',
+      'https://hub.example/elsewhere',
+      'https://hub.example/authorize/u2',
+      'https://hub.example/authorize/u1?x="><b>',
+      'https://hub.example/authorize/u1#frag'
+    ]) {
+      const res = await request(handoffApp({ ...answered, returnTo })).get('/interaction/u1/continue');
+      expect(res.status, returnTo).toBe(400);
+      expect(res.text).not.toContain('refresh');
+    }
+  });
+
+  it('refuses a resume URL that does not parse', async () => {
+    const res = await request(handoffApp({ ...answered, returnTo: 'not a url' })).get('/interaction/u1/continue');
+    expect(res.status).toBe(400);
+  });
+
+  it('refuses a URL that names another interaction than the cookie does', async () => {
+    const res = await request(handoffApp({ ...answered, returnTo: 'https://hub.example/authorize/u1' })).get('/interaction/u2/continue');
+    expect(res.status).toBe(400);
+    expect(res.text).not.toContain('refresh');
+  });
+
+  it('goes back to the form while there is no answer to hand off', async () => {
+    const res = await request(handoffApp({ uid: 'u1', returnTo: 'https://hub.example/authorize/u1' })).get('/interaction/u1/continue');
+    expect(res.status).toBe(303);
+    expect(res.headers.location).toBe('.');
+  });
+
+  it('says the request expired when the interaction is gone', async () => {
+    const res = await request(handoffApp(async () => { throw new Error('interaction not found'); })).get('/interaction/u1/continue');
+    expect(res.status).toBe(400);
+    expect(res.text).toContain('expired');
   });
 });
 

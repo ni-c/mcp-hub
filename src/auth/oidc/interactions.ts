@@ -3,7 +3,8 @@ import type Provider from 'oidc-provider';
 
 import type { CimdResolver } from '../cimd.js';
 import { renderConsentPage } from '../consent-page.js';
-import { allowFormActionTo, authSecurityHeaders } from '../headers.js';
+import { renderHandoffPage } from '../handoff-page.js';
+import { authSecurityHeaders } from '../headers.js';
 import { renderLoginPage } from '../login-page.js';
 import { OperatorFactors } from '../factors.js';
 import type { TwoFactorMode } from '../factors.js';
@@ -82,8 +83,7 @@ export function createOidcInteractionRoutes(options: OidcInteractionOptions): Ro
 
   // The pages this router serves are the ones with a password field on them, so
   // they need the anti-clickjacking and no-store headers at least as much as
-  // the token endpoint does. `allowFormActionTo` narrows the CSP afterwards for
-  // the single page that has a redirect target to allow.
+  // the token endpoint does.
   router.use(authSecurityHeaders);
   const secure = new URL(options.externalUrl).protocol === 'https:';
 
@@ -127,7 +127,6 @@ export function createOidcInteractionRoutes(options: OidcInteractionOptions): Ro
         const params = details.params as { client_id?: string; redirect_uri?: string; resource?: string };
         const redirectUri = String(params.redirect_uri ?? '');
         const identity = await identityOf(String(params.client_id), params.resource);
-        allowFormActionTo(res, redirectUri);
 
         if (details.prompt.name === 'login') {
           res
@@ -182,7 +181,6 @@ export function createOidcInteractionRoutes(options: OidcInteractionOptions): Ro
       }
       if (verdict.outcome !== 'ok') {
         const identity = await identityOf(String(params.client_id), params.resource);
-        allowFormActionTo(res, redirectUri);
         if (verdict.outcome === 'paused') res.set('Retry-After', String(verdict.retryAfterSeconds));
         const [status, message] =
           verdict.outcome === 'disabled'
@@ -217,7 +215,8 @@ export function createOidcInteractionRoutes(options: OidcInteractionOptions): Ro
         maxAge: SESSION_TTL_MS,
         path: '/'
       });
-      await provider.interactionFinished(req, res, { login: { accountId: HUB_ACCOUNT_ID, amr: verdict.amr } }, { mergeWithLastSubmission: false });
+      await provider.interactionResult(req, res, { login: { accountId: HUB_ACCOUNT_ID, amr: verdict.amr } }, { mergeWithLastSubmission: false });
+      res.redirect(303, 'continue');
     })
   );
 
@@ -250,7 +249,8 @@ export function createOidcInteractionRoutes(options: OidcInteractionOptions): Ro
       }
 
       if (action !== 'approve') {
-        await provider.interactionFinished(req, res, { error: 'access_denied' }, { mergeWithLastSubmission: false });
+        await provider.interactionResult(req, res, { error: 'access_denied' }, { mergeWithLastSubmission: false });
+        res.redirect(303, 'continue');
         return;
       }
 
@@ -263,7 +263,57 @@ export function createOidcInteractionRoutes(options: OidcInteractionOptions): Ro
       console.log(`mcp-hub: approved OAuth client ${logSafe(clientId)} for ${logSafe(String(params.redirect_uri ?? ''))}`);
       // The grant itself is minted by loadExistingGrant on the resumed request,
       // which is the same code path an already-approved client takes.
-      await provider.interactionFinished(req, res, { consent: {} }, { mergeWithLastSubmission: true });
+      await provider.interactionResult(req, res, { consent: {} }, { mergeWithLastSubmission: true });
+      res.redirect(303, 'continue');
+    })
+  );
+
+  // Where a login or consent answer lands: the form's navigation ends here, on
+  // the hub, and the page starts a new one to the provider's own resume URL.
+  // See handoff-page.ts for why (#157).
+  const issuerOrigin = new URL(options.externalUrl).origin;
+  router.get(
+    '/interaction/:uid/continue',
+    earlyRateLimit(15 * 60_000, 100, 500),
+    asyncHandler(async (req, res) => {
+      let details;
+      try {
+        details = await provider.interactionDetails(req, res);
+      } catch {
+        expired(res, 400, 'Authorization request expired. Close this window and connect again.');
+        return;
+      }
+      // The provider finds the interaction by its cookie, not by the URL;
+      // the two must name the same one.
+      if (details.uid !== req.params.uid) {
+        expired(res, 400, 'Authorization request expired. Close this window and connect again.');
+        return;
+      }
+      if (!details.result) {
+        res.redirect(303, '.');
+        return;
+      }
+      // returnTo comes from the provider's session, not the request; checked
+      // anyway, because this page sends the browser wherever it says. An origin
+      // alone is not enough: `blob:https://hub/...` has the hub's origin.
+      let returnTo: URL;
+      try {
+        returnTo = new URL(details.returnTo);
+      } catch {
+        expired(res, 400, 'Authorization request expired. Close this window and connect again.');
+        return;
+      }
+      const isResume =
+        (returnTo.protocol === 'https:' || returnTo.protocol === 'http:') &&
+        returnTo.origin === issuerOrigin &&
+        returnTo.pathname.endsWith(`/authorize/${details.uid}`) &&
+        returnTo.search === '' &&
+        returnTo.hash === '';
+      if (!isResume) {
+        expired(res, 400, 'Authorization request expired. Close this window and connect again.');
+        return;
+      }
+      res.status(200).type('html').send(renderHandoffPage(returnTo.href));
     })
   );
 

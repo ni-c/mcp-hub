@@ -93,10 +93,13 @@ metadata document URL under *Identified by*; on the DCR path the hub logs a
 on its own.
 
 ::: tip Sign in appears to do nothing?
-On hubs older than 0.7.0 the interactive pages sent a `form-action 'self'`
-CSP, which browsers also apply to the redirect that carries the code back to
-the client. The password was accepted and the redirect silently dropped, so
-the window just sat there. Upgrade the hub.
+Browsers apply the pages' `form-action` CSP to every redirect a form
+submission leads to. Before 0.13.4 the chain ran from the password form all
+the way to the client, and a client whose callback redirects once more (Google
+Gemini goes on to `gemini.google.com`) was blocked there: the password was
+accepted and the window just sat on it. Since 0.13.4 the submission ends on a
+short hand-off page on the hub, which sends the browser back to the client
+without a form. Upgrade the hub.
 :::
 
 ## Codex CLI

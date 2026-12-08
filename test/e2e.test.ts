@@ -251,24 +251,48 @@ describe('OAuth', () => {
     expect(page.headers['referrer-policy']).toBe('no-referrer');
   });
 
-  // A form submission is checked against form-action at every hop, and the last
-  // hop is the redirect back to the client. Without the client's origin the
-  // browser blocks it and the login window silently does nothing.
-  it('lets the interactive pages redirect to the client that was authorized', async () => {
+  // A form submission is checked against form-action at every hop of the
+  // redirect chain it starts, and a client's callback may redirect again to an
+  // origin nobody can list (#157). So the submission ends on the hub's own
+  // hand-off page, which starts the way back as a new navigation.
+  it('ends every submission on the hub and hands off without widening form-action', async () => {
     const clientId = await registerClient('form-action');
-    const page = await authPage(request.agent(hub.app), clientId);
-    expect(page.headers['content-security-policy']).toContain("form-action 'self' http://localhost:33418;");
-
-    // The retry after a wrong password has to reach the same redirect.
+    const agent = request.agent(hub.app);
+    const page = await authPage(agent, clientId);
+    expect(page.headers['content-security-policy']).toContain("form-action 'self';");
+    expect(page.headers['content-security-policy']).not.toContain('33418');
+    const base = page.request.url.replace(/^https?:\/\/[^/]+/, '').replace(/[^/]*$/, '');
     const { request: token, action } = formFields(page.text);
-    const retry = await request
-      .agent(hub.app)
-      .post(action.startsWith('/') ? action : `${page.request.url.replace(/^https?:\/\/[^/]+/, '').replace(/[^/]*$/, '')}${action}`)
-      .type('form')
-      .send({ password: 'nope', request: token });
-    expect([401, 400]).toContain(retry.status);
+    const post = action.startsWith('/') ? action : `${base}${action}`;
 
-    // Nothing else on the hub is widened.
+    // Before an answer there is nothing to hand off: back to the form.
+    const early = await agent.get(`${base}continue`).redirects(0);
+    expect(early.status).toBe(303);
+    expect(early.headers.location).toBe('.');
+
+    const retry = await agent.post(post).type('form').send({ password: 'nope', request: token });
+    expect([401, 400]).toContain(retry.status);
+    expect(retry.headers['content-security-policy']).toContain("form-action 'self';");
+
+    const submitted = await agent.post(post).type('form').send({ password: PASSWORD, request: token }).redirects(0);
+    expect(submitted.status).toBe(303);
+    expect(submitted.headers.location).toBe('continue');
+
+    const handoff = await agent.get(`${base}continue`).redirects(0);
+    expect(handoff.status).toBe(200);
+    expect(handoff.headers['content-security-policy']).toContain("form-action 'self';");
+    expect(handoff.headers['content-security-policy']).toContain("frame-ancestors 'none'");
+    expect(handoff.text).not.toMatch(/<script|<form/i);
+    const target = /<meta http-equiv="refresh" content="0;url=([^"]+)">/.exec(handoff.text)?.[1];
+    expect(target).toBeDefined();
+    expect(new URL(target!).pathname).toMatch(/^\/authorize\//);
+    expect(handoff.text).toContain(`<a href="${target}">Continue</a>`);
+
+    const resumed = await agent.get(new URL(target!).pathname).redirects(0);
+    expect(resumed.status).toBe(303);
+    expect(new URL(resumed.headers.location as string).searchParams.get('code')).toBeTruthy();
+
+    // Nothing else on the hub is widened either.
     const metadata = await request(hub.app).get('/.well-known/oauth-authorization-server').expect(200);
     expect(metadata.headers['content-security-policy']).toContain("form-action 'self';");
   });

@@ -43,15 +43,15 @@ export function renderIdentity(redirectUri: string, identity: ClientIdentity): s
   return lines.join('\n');
 }
 
-/** Shared chrome for the two interactive pages, login and consent. */
-export function renderPage(title: string, body: string): string {
+/** Shared chrome for the interactive pages. `head` is trusted markup, never input. */
+export function renderPage(title: string, body: string, head = ''): string {
   return `<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex">
-<title>${escapeHtml(title)}</title>
+${head}<title>${escapeHtml(title)}</title>
 <style>
   :root { color-scheme: light dark; --bg: #111826; --card: #1f2937; --text: #e5e7eb; --muted: #9ca3af; --line: #374151; --field: #111826; --accent: #6366f1; --error: #f87171; --shadow: rgb(0 0 0 / 40%); }
   @media (prefers-color-scheme: light) {
@@ -68,6 +68,7 @@ export function renderPage(title: string, body: string): string {
   .target { display: block; margin: 0 0 1.25rem; padding: 0.6rem; border-radius: 8px; background: var(--field); border: 1px solid var(--line); font-family: ui-monospace, monospace; font-size: 0.8rem; color: var(--text); overflow-wrap: anywhere; }
   .label { color: var(--muted); font-size: 0.75rem; margin: 0 0 0.35rem; }
   .error { color: var(--error); font-size: 0.85rem; margin: 0.75rem 0 0; }
+  .card a { color: var(--accent); }
 </style>
 </head>
 <body>

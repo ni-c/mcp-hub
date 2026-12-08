@@ -376,7 +376,11 @@ backstop.
 ## Browser-facing hardening
 
 The login and consent pages deny framing and carry a restrictive
-Content-Security-Policy. Auth responses are `Cache-Control: no-store`. The
+Content-Security-Policy: no script at all, and `form-action 'self'` with no
+other origin. A submission ends on the hub's own hand-off page, which sends the
+browser on to the client with a refresh and a link rather than a form, so no
+client origin, and none its callback redirects to, has to be allowed. Auth
+responses are `Cache-Control: no-store`. The
 session cookie is `HttpOnly`, `SameSite=Lax` and carries the `__Host-` prefix
 when `EXTERNAL_URL` is HTTPS.
 
