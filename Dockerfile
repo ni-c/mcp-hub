@@ -27,7 +27,7 @@ COPY --from=ghcr.io/astral-sh/uv:0.12.3@sha256:2d890623d310b57771ce840f0da5eed5f
 # current npm still pins four vendored packages to vulnerable releases, so
 # overwrite those in place with the fixed same-major versions (identical
 # dependency footprint, verified against the registry). tar 7.5.24 still has
-# nineteen advisories that only tar 8 fixes, and npm 12 cannot run on tar 8;
+# twenty-one advisories that only tar 8 fixes, and npm 12 cannot run on tar 8;
 # .trivyignore lists them, with the reason and an expiry date.
 # This sits *before* the apt layer on purpose: it is the expensive one (four
 # packages fetched and unpacked, under QEMU on arm64), it does not rot with
