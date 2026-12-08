@@ -247,10 +247,13 @@ them, except `MCP_PING_INTERVAL_MS=0` to turn the keepalive probe off):
 
 A ping that times out or fails at the transport is treated as death: the
 client is closed, which triggers the same restart path an exit would. A
-JSON-RPC error reply is not: the peer answered, so it is left `up`. A
-`-32601 Method not found` from a server that does not implement `ping` also
-stops the probe until the child restarts; any other code keeps probing. There is no separate "unhealthy but running"
-state to reason about.
+JSON-RPC error reply is not: the peer answered, so it is left `up` and asked
+again at the next interval. That includes `-32601 Method not found` from a
+server that does not implement `ping`; asking again is what notices the day
+the answers stop. The exception is a lost session, `-32000` or `-32001` (which
+SDK servers send even at HTTP 200): only a new session gets the child working
+again, so it restarts. There is no separate "unhealthy but running" state to
+reason about.
 
 While a server is not `up`, its path answers a JSON-RPC error with HTTP `503`
 naming the state. A client gets a clear failure instead of a hanging request.
