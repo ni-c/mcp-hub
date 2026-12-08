@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <!-- #region changelog -->
 
+## [Unreleased]
+
+### Fixed
+
+- **Signing in completes for clients whose callback redirects again** (#157).
+  Browsers check `form-action` at every hop of the redirect chain a form
+  submission starts, and Google Gemini's callback on
+  `oauth-redirect.googleusercontent.com` redirects on to `gemini.google.com`,
+  an origin the hub could not have listed: Authorize did nothing, and a second
+  click said the request had expired. A login or consent submission now ends on
+  a short hand-off page on the hub, which sends the browser on to the client
+  with a refresh and a link instead of a form. Clients that drive the flow
+  without a browser follow that page's `<meta http-equiv="refresh">`.
+
+### Security
+
+- The interactive auth pages send `form-action 'self'` and nothing else. They
+  used to add the client's redirect origin, which the hand-off page makes
+  unnecessary, so a page can no longer submit to any other origin.
+
 ## [0.13.3] - 2026-12-08
 
 ### Fixed

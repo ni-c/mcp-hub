@@ -60,6 +60,36 @@ function toPath(url: string): string {
   return `${parsed.pathname}${parsed.search}`;
 }
 
+/** Resolves a redirect target against the path that answered with it. */
+export function resolveRedirect(next: string, from: string): string {
+  if (next.startsWith('http')) return next;
+  return toPath(new URL(next, `http://placeholder.invalid${from.split('?')[0]}`).href.replace('http://placeholder.invalid', ''));
+}
+
+/** The target of a `<meta http-equiv="refresh">`, which the hand-off page navigates with. */
+export function refreshTarget(html: string): string | undefined {
+  const raw = /<meta http-equiv="refresh" content="0;url=([^"]*)"/.exec(html)?.[1];
+  return raw?.replace(/&#(\d+);/g, (_m, code: string) => String.fromCharCode(Number(code)));
+}
+
+/**
+ * Where a login or consent POST leads once its hand-off page is passed: the
+ * provider's resume path. The POST answers 303 to the hand-off page, and that
+ * page sends the browser on with a refresh rather than a redirect (#157).
+ */
+export async function resumePathAfter(
+  agent: ReturnType<typeof request.agent>,
+  submitted: { status: number; headers: Record<string, unknown> },
+  postPath: string
+): Promise<string> {
+  const next = submitted.headers.location as string | undefined;
+  if (!next) throw new Error(`form post to ${postPath} did not redirect: ${submitted.status}`);
+  const handoff = await agent.get(resolveRedirect(next, postPath)).redirects(0);
+  const resumeTo = handoff.status === 200 ? refreshTarget(handoff.text) : undefined;
+  if (!resumeTo) throw new Error(`no hand-off page after ${postPath}: ${handoff.status}`);
+  return toPath(resumeTo);
+}
+
 /** Resolves a form's `action` against the page it was served from. */
 function formAction(html: string, pagePath: string): string {
   const action = /<form[^>]*action="([^"]*)"/.exec(html)?.[1] ?? '';
@@ -151,13 +181,19 @@ export async function authorizeInBrowser(
       const submitted = await agent.post(action).type('form').send(body).redirects(0);
       const next = submitted.headers.location as string | undefined;
       if (!next) throw new Error(`form post to ${action} did not redirect: ${submitted.status}`);
-      location = next.startsWith(options.redirectUri) ? next : toPath(next);
+      location = next.startsWith(options.redirectUri) ? next : resolveRedirect(next, action);
+      continue;
+    }
+
+    const refresh = res.status === 200 && typeof res.text === 'string' ? refreshTarget(res.text) : undefined;
+    if (refresh) {
+      location = refresh.startsWith(options.redirectUri) ? refresh : toPath(refresh);
       continue;
     }
 
     const next = res.headers.location as string | undefined;
     if (!next) throw new Error(`stalled at hop ${hop} on ${location}: ${res.status} ${String(res.text).slice(0, 200)}`);
-    location = next.startsWith(options.redirectUri) ? next : toPath(next);
+    location = next.startsWith(options.redirectUri) ? next : resolveRedirect(next, location);
   }
   throw new Error('authorization did not settle');
 }

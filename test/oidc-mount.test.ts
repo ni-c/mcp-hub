@@ -18,6 +18,7 @@ import { OidcTokenVerifier } from '../src/auth/oidc/verifier.js';
 import { mintApiToken } from '../src/auth/api-tokens.js';
 import { buildOidcProvider } from '../src/auth/oidc/provider.js';
 import { AuthStore } from '../src/auth/store.js';
+import { resumePathAfter } from './auth-flow.js';
 
 const EXTERNAL_URL = 'http://127.0.0.1:9977/';
 const REDIRECT_URI = 'https://claude.ai/api/mcp/auth_callback';
@@ -75,7 +76,7 @@ async function authorize(
         .type('form')
         .send({ password: PASSWORD, request: uid! })
         .redirects(0);
-      location = toPath(submitted.headers.location as string);
+      location = await resumePathAfter(agent, submitted, `/interaction/${uid}/login`);
       continue;
     }
     const next = res.headers.location as string | undefined;
@@ -530,7 +531,7 @@ async function registerClientId(): Promise<string> {
  */
 async function signIn(agent: ReturnType<typeof request.agent>, uid: string): Promise<void> {
   const submitted = await agent.post(`/interaction/${uid}/login`).type('form').send({ password: PASSWORD, request: uid }).redirects(0);
-  await agent.get(toPath(submitted.headers.location as string)).redirects(0);
+  await agent.get(await resumePathAfter(agent, submitted, `/interaction/${uid}/login`)).redirects(0);
 }
 
 /** Walks to the interaction page and returns it, without submitting. */
@@ -622,7 +623,7 @@ describe('the login and consent pages', () => {
       .type('form')
       .send({ request: consentUid, csrf, action: 'approve' })
       .redirects(0);
-    const back = await agent.get(toPath(approved.headers.location as string)).redirects(0);
+    const back = await agent.get(await resumePathAfter(agent, approved, `/interaction/${consentUid}/consent`)).redirects(0);
     expect(back.headers.location).toContain('code=');
     // Approving is remembered, so the same client is not asked again.
     expect(store.getApproval(second)).toBeDefined();
@@ -662,8 +663,8 @@ describe('the login and consent pages', () => {
       .type('form')
       .send({ request: consentUid, csrf, action: 'deny' })
       .redirects(0);
-    // Resumes, and the resume redirects back to the client with the refusal.
-    const location = toPath(denied.headers.location as string);
+    // The hand-off page, then the resume, which redirects back to the client with the refusal.
+    const location = await resumePathAfter(agent, denied, `/interaction/${consentUid}/consent`);
     const back = await agent.get(location).redirects(0);
     expect(back.headers.location).toContain('error=access_denied');
   });
