@@ -20,6 +20,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   interval pings again. Timeouts and transport failures still restart the
   child. `MCP_PING_INTERVAL_MS=0` disables the probe.
 
+### Security
+
+- The image overwrites npm's vendored `tar` with 7.5.24 (was 7.5.22), which
+  fixes CVE-2026-140242. Nineteen further HIGH advisories in that copy
+  (CVE-2026-140229 to CVE-2026-140252) are fixed only in tar 8, which npm 12
+  cannot run on. They are listed in `.trivyignore` until 2027-01-31, with the
+  reason: the hub reaches this tar only when `npx` unpacks a package that it
+  then runs anyway. The list goes once npm ships tar 8.
+
 ## [0.13.2] - 2026-12-01
 
 ### Security

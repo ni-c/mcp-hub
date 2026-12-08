@@ -1,0 +1,34 @@
+# npm's vendored tar (/usr/local/lib/node_modules/npm/node_modules/tar), not a
+# dependency of the hub. These advisories are fixed only in tar 8, and npm 12
+# (12.2.3 included) declares `tar ^7.5.x` and fails on tar 8: `npm pack`,
+# `npm install` and `npx` all end in "source.once is not a function". The
+# Dockerfile overwrites tar with 7.5.24, which fixes CVE-2026-140242 and none of
+# these.
+#
+# Why accepting them for a while is tolerable: the hub reaches this tar only when
+# `npx` unpacks a package an operator configured, and that package's code then
+# runs with the same rights anyway. A crafted tarball buys an attacker nothing
+# that the package itself does not already have.
+#
+# The expiry is deliberate: on that date the image scan fails again and this
+# list has to be decided anew. Delete it as soon as an npm release vendors
+# tar >= 8.0.2 (check `npm view npm@latest dependencies.tar`).
+CVE-2026-140229 exp:2027-01-31
+CVE-2026-140230 exp:2027-01-31
+CVE-2026-140231 exp:2027-01-31
+CVE-2026-140234 exp:2027-01-31
+CVE-2026-140235 exp:2027-01-31
+CVE-2026-140236 exp:2027-01-31
+CVE-2026-140238 exp:2027-01-31
+CVE-2026-140239 exp:2027-01-31
+CVE-2026-140240 exp:2027-01-31
+CVE-2026-140241 exp:2027-01-31
+CVE-2026-140244 exp:2027-01-31
+CVE-2026-140245 exp:2027-01-31
+CVE-2026-140246 exp:2027-01-31
+CVE-2026-140247 exp:2027-01-31
+CVE-2026-140248 exp:2027-01-31
+CVE-2026-140249 exp:2027-01-31
+CVE-2026-140250 exp:2027-01-31
+CVE-2026-140251 exp:2027-01-31
+CVE-2026-140252 exp:2027-01-31
